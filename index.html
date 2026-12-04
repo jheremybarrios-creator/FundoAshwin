@@ -172,6 +172,9 @@
     <button class="navitem" data-screen="ganado"><span>Ganado</span></button>
     <button class="navitem" data-screen="movimientos"><span>Costos e ingresos</span></button>
     <button class="navitem" data-screen="reportes"><span>Reportes</span></button>
+    <div class="group-label">Finanzas</div>
+    <button class="navitem" data-screen="facturas"><span>Facturas</span></button>
+    <button class="navitem" data-screen="creditos"><span>Créditos</span></button>
     <div class="group-label">Control de leche</div>
     <button class="navitem" data-screen="registro"><span>Registro diario</span></button>
     <button class="navitem" data-screen="liquidacion"><span>Liquidación quincenal</span></button>
@@ -234,7 +237,7 @@ function askConfirm(msg, okText, danger){
 // =====================================================================
 // Datos
 // =====================================================================
-let state = { parcelas:[], siembras:[], ganado:[], movimientos:[], personas:[], grupos:[], registros:[], hectareas:[], labores:[], inversiones:[] };
+let state = { parcelas:[], siembras:[], ganado:[], movimientos:[], personas:[], grupos:[], registros:[], hectareas:[], labores:[], inversiones:[], facturas:[], creditos:[], cuotas:[], eventos_ganado:[] };
 let faltanTablas = [];
 const CATEGORIAS = {
   agricola: { costo:['Semillas','Riego','Mano de obra','Fertilizante','Fumigación','Maquinaria','Transporte','Otro'], ingreso:['Venta de cosecha','Otro'] },
@@ -250,7 +253,8 @@ async function fetchAll(){
   const tablas = [
     ['parcelas','created_at',true], ['siembras','created_at',true], ['ganado','created_at',true],
     ['movimientos','fecha',false], ['personas',null], ['grupos',null], ['registros','fecha',false],
-    ['hectareas','numero',true], ['labores','fecha',false], ['inversiones','fecha',false]
+    ['hectareas','numero',true], ['labores','fecha',false], ['inversiones','fecha',false],
+    ['facturas','fecha_emision',false], ['creditos','created_at',true], ['cuotas','fecha_pago',true], ['eventos_ganado','fecha',false]
   ];
   faltanTablas = [];
   const res = await Promise.all(tablas.map(([t,ord,asc])=>{
@@ -332,9 +336,9 @@ function diasSinRegistro(n){
 // =====================================================================
 // Navegación
 // =====================================================================
-let nav = { screen:'dashboard', parcelaId:null, hectareaId:null };
+let nav = { screen:'dashboard', parcelaId:null, hectareaId:null, ganadoId:null };
 function go(screen, extra){
-  nav = Object.assign({screen, parcelaId:null, hectareaId:null}, extra||{});
+  nav = Object.assign({screen, parcelaId:null, hectareaId:null, ganadoId:null}, extra||{});
   render(); window.scrollTo(0,0);
 }
 function setActiveNav(){
@@ -359,12 +363,12 @@ function render(){
   main.innerHTML = '';
   if(faltanTablas.length){
     const b = document.createElement('div'); b.className='banner';
-    b.innerHTML = '<b>Faltan tablas en la base de datos:</b> '+faltanTablas.join(', ')+'. Ejecuta el archivo <code>supabase-cambios.sql</code> en Supabase → SQL Editor. Mientras tanto, esas partes no guardarán datos.';
+    b.innerHTML = '<b>Faltan tablas en la base de datos:</b> '+faltanTablas.join(', ')+'. Ejecuta en Supabase → SQL Editor el archivo <code>'+(faltanTablas.some(t=>['facturas','creditos','cuotas','eventos_ganado'].includes(t))?'supabase-v3.sql':'supabase-cambios.sql')+'</code>. Mientras tanto, esas partes no guardarán datos.';
     main.appendChild(b);
   }
   const renderers = { facil:renderFacil, dashboard:renderDashboard, inversion:renderInversion, indicadores:renderIndicadores,
     parcelas:renderParcelas, ganado:renderGanado, movimientos:renderMovimientos, reportes:renderReportes,
-    registro:renderRegistro, liquidacion:renderLiquidacion };
+    registro:renderRegistro, liquidacion:renderLiquidacion, facturas:renderFacturas, creditos:renderCreditos };
   (renderers[nav.screen] || renderDashboard)(main);
 }
 function card(title, innerHTML, right){
@@ -445,6 +449,7 @@ function renderDashboard(main){
     const dias = ref ? daysBetween(ref, hoy) : null;
     if(dias===null || dias>=15){ const p = state.parcelas.find(x=>x.id===h.parcela_id); alertas.push(['yellow', esc(p?p.nombre:'')+' · Hectárea '+h.numero+': '+(dias===null?'tiene cultivo pero ningún trabajo anotado':'sin trabajos anotados hace '+dias+' días')+'.']); }
   });
+  alertas.unshift(...alertasFinanzas(), ...alertasGanado());
   const html = alertas.length ? '<ul class="alert-list">'+alertas.map(a=>'<li><span class="dot '+a[0]+'"></span><span>'+a[1]+'</span></li>').join('')+'</ul>'
     : '<ul class="alert-list"><li><span class="dot green"></span><span>Todo al día. No hay alertas.</span></li></ul>';
   main.appendChild(card('Alertas', html));
@@ -853,32 +858,182 @@ async function guardarLabor(o){
 // =====================================================================
 // Ganado
 // =====================================================================
+// ---- Ficha reproductiva y sanitaria del ganado
+const TIPOS_EVENTO = ['Celo','Inseminación','Monta natural','Diagnóstico de preñez','Parto','Aborto','Secado','Vacuna','Desparasitación','Tratamiento','Pesaje','Otro'];
+const ICONO_EVENTO = {'Celo':'🔥','Inseminación':'💉','Monta natural':'🐂','Diagnóstico de preñez':'🩺','Parto':'🐄','Aborto':'⚠️','Secado':'🥛','Vacuna':'💊','Desparasitación':'🪱','Tratamiento':'🩹','Pesaje':'⚖️','Otro':'📝'};
+const DIAS_GESTACION = 283, DIAS_SECADO = 60, DIAS_CELO = 21;
+const sid = x => String(x);
+function eventosDe(gid){ return state.eventos_ganado.filter(e=>sid(e.ganado_id)===sid(gid)).sort((a,b)=>b.fecha.localeCompare(a.fecha) || sid(b.created_at||'').localeCompare(sid(a.created_at||''))); }
+// Calcula la situación reproductiva de un animal a partir de sus eventos
+function estadoRepro(g){
+  const ev = eventosDe(g.id), hoy = todayISO();
+  const ultimo = t => ev.find(e=>t.includes(e.tipo));
+  const parto = ultimo(['Parto','Aborto']), servicio = ultimo(['Inseminación','Monta natural']);
+  const servVal = servicio && (!parto || servicio.fecha > parto.fecha) ? servicio : null;
+  const diag = servVal ? ev.find(e=>e.tipo==='Diagnóstico de preñez' && e.fecha>=servVal.fecha) : null;
+  const secado = ultimo(['Secado']);
+  const r = { parto, servicio:servVal, diag, preñada:false, fpp:null, fsecado:null, seca: !!(secado && (!parto || secado.fecha>parto.fecha)) || g.estado==='Seco' };
+  if(servVal && diag && diag.resultado==='Preñada'){ r.preñada = true; r.fpp = addDays(servVal.fecha, DIAS_GESTACION); r.fsecado = addDays(r.fpp, -DIAS_SECADO); }
+  r.diasLactancia = parto && !r.seca ? daysBetween(parto.fecha, hoy) : null;
+  r.diasAbiertos = parto && !r.preñada ? daysBetween(parto.fecha, hoy) : null;
+  if(r.preñada) r.texto = 'Preñada · parto ~'+fmtDate(r.fpp), r.tone='green';
+  else if(servVal && !diag) r.texto = 'Servida el '+fmtDate(servVal.fecha)+' · falta confirmar', r.tone='yellow';
+  else if(servVal && diag && diag.resultado!=='Preñada') r.texto = 'Vacía (diagnóstico negativo)', r.tone='red';
+  else if(parto) r.texto = 'Vacía · '+r.diasAbiertos+' días desde el parto', r.tone = r.diasAbiertos>90 ? 'red' : '';
+  else r.texto = 'Sin datos reproductivos', r.tone='';
+  return r;
+}
+// Próximas tareas de un animal: [fecha, texto, nivel]
+function tareasDe(g){
+  if(g.estado==='Vendido') return [];
+  const r = estadoRepro(g), hoy = todayISO(), t = [];
+  if(r.servicio && !r.diag){
+    const dias = daysBetween(r.servicio.fecha, hoy);
+    if(dias < DIAS_CELO+3) t.push([addDays(r.servicio.fecha, DIAS_CELO), 'Vigilar si repite celo (21 días del servicio)', dias>=DIAS_CELO-2?'yellow':'']);
+    t.push([addDays(r.servicio.fecha, 35), 'Confirmar preñez con el veterinario', dias>=35?'red':dias>=30?'yellow':'']);
+  }
+  if(r.preñada){
+    if(!r.seca) t.push([r.fsecado, 'Secar (60 días antes del parto)', daysBetween(hoy,r.fsecado)<=7?(daysBetween(hoy,r.fsecado)<0?'red':'yellow'):'']);
+    t.push([r.fpp, 'Parto probable', daysBetween(hoy,r.fpp)<=15?(daysBetween(hoy,r.fpp)<0?'red':'yellow'):'']);
+  }
+  if(r.parto && !r.servicio && !r.preñada && r.diasAbiertos>=45) t.push([addDays(r.parto.fecha,45), 'Ya puede volver a servirse ('+r.diasAbiertos+' días desde el parto)', r.diasAbiertos>90?'red':'yellow']);
+  // Próximas dosis (vacunas, desparasitación, tratamientos) que aún no se han aplicado
+  eventosDe(g.id).filter(e=>e.proxima_fecha).forEach(e=>{
+    const aplicado = eventosDe(g.id).some(x=>x.tipo===e.tipo && x.fecha>=e.proxima_fecha && x.id!==e.id && (x.detalle||'')===(e.detalle||''));
+    if(!aplicado){ const d = daysBetween(hoy, e.proxima_fecha); t.push([e.proxima_fecha, 'Próxima dosis: '+e.tipo+(e.detalle?' ('+e.detalle+')':''), d<0?'red':d<=7?'yellow':'']); }
+  });
+  return t.sort((a,b)=>a[0].localeCompare(b[0]));
+}
+function alertasGanado(){
+  const out = [];
+  state.ganado.forEach(g=>tareasDe(g).forEach(([f,txt,nivel])=>{
+    if(!nivel) return;
+    const d = daysBetween(todayISO(), f);
+    out.push([nivel, '<b>'+esc(g.arete)+(g.nombre?' '+esc(g.nombre):'')+'</b>: '+esc(txt)+' — '+fmtDate(f)+(d<0?' (hace '+(-d)+' días)':d===0?' (hoy)':' (en '+d+' días)')+'.']);
+  }));
+  return out;
+}
+
 function renderGanado(main){
-  main.appendChild(titleBlock('Ganado','Animales del fundo y su gasto operativo'));
+  if(nav.ganadoId) return renderFichaAnimal(main);
+  main.appendChild(titleBlock('Ganado','Animales del fundo, su situación reproductiva y su gasto. Toca un arete para ver su ficha.'));
+  const activos = state.ganado.filter(g=>g.estado!=='Vendido'), estados = activos.map(g=>[g,estadoRepro(g)]);
+  const preñadas = estados.filter(([,r])=>r.preñada).length;
+  const partos30 = estados.filter(([,r])=>r.fpp && daysBetween(todayISO(), r.fpp)>=0 && daysBetween(todayISO(), r.fpp)<=30).length;
+  const abiertas = estados.filter(([,r])=>r.diasAbiertos!=null && r.diasAbiertos>90).length;
+  main.appendChild(card('', '<div class="grid grid-4">'+
+    metric('Animales activos', activos.length, 'accent', state.ganado.length+' registrados') +
+    metric('Preñadas', preñadas, preñadas?'success':'', activos.length?fmtPct(preñadas/activos.length*100)+' del hato':'') +
+    metric('Partos en 30 días', partos30, partos30?'warn':'') +
+    metric('Vacías +90 días', abiertas, abiertas?'danger':'success', 'Cada día vacía es leche que no llega') + '</div>'));
   const formCard = card('Agregar animal', '<div class="form-row">'+
-    field('g-arete','Arete / ID','text','052') + field('g-tipo','Tipo','text','Vaca lechera') + field('g-fnac','Fecha nacimiento','date','') +
-    selectField('g-estado','Estado',['Activo','Seco','Vendido']) +
+    field('g-arete','Arete / ID','text','052') + field('g-nombre','Nombre','text','Lucera') + field('g-tipo','Tipo','text','Vaca lechera') + field('g-raza','Raza','text','Holstein') +
+    field('g-fnac','Fecha nacimiento','date','') + selectField('g-estado','Estado',['Activo','Seco','Vendido']) +
     '<button class="btn-primary" id="btn-add-ganado">Agregar</button></div>');
   main.appendChild(formCard);
   const rows = state.ganado.map(g=>{
-    const gasto = sum(state.movimientos.filter(m=>m.ganado_id===g.id && m.tipo==='costo'), m=>m.monto);
-    return '<tr><td>'+esc(g.arete)+'</td><td>'+esc(g.tipo)+'</td><td>'+fmtDate(g.fecha_nacimiento)+'</td><td><select data-estado="'+g.id+'">'+['Activo','Seco','Vendido'].map(e=>'<option'+(e===g.estado?' selected':'')+'>'+e+'</option>').join('')+'</select></td><td class="num">'+fmtMoney(gasto)+'</td>'+
-      '<td><button class="btn-danger" data-del="'+g.id+'">Eliminar</button></td></tr>';
+    const gasto = sum(state.movimientos.filter(m=>sid(m.ganado_id)===sid(g.id) && m.tipo==='costo'), m=>m.monto);
+    const r = estadoRepro(g), prox = tareasDe(g)[0];
+    return '<tr><td><button class="btn-link" data-ficha="'+g.id+'"><b>'+esc(g.arete)+'</b>'+(g.nombre?' · '+esc(g.nombre):'')+'</button></td><td>'+esc([g.tipo,g.raza].filter(Boolean).join(' · '))+'</td>'+
+      '<td><select data-estado="'+g.id+'">'+['Activo','Seco','Vendido'].map(e=>'<option'+(e===g.estado?' selected':'')+'>'+e+'</option>').join('')+'</select></td>'+
+      '<td><span class="badge '+r.tone+'">'+esc(r.texto)+'</span></td>'+
+      '<td>'+(prox?'<span class="badge '+prox[2]+'">'+fmtDate(prox[0])+'</span> '+esc(prox[1]):'—')+'</td>'+
+      '<td class="num">'+fmtMoney(gasto)+'</td><td><button class="btn-danger" data-del="'+g.id+'">Eliminar</button></td></tr>';
   }).join('');
   const listCard = card('Animales registrados', state.ganado.length ?
-    '<div class="table-wrap"><table><tr><th>Arete</th><th>Tipo</th><th>Nacimiento</th><th>Estado</th><th class="num">Gasto total</th><th></th></tr>'+rows+'</table></div>' : '<div class="empty">Todavía no hay animales registrados.</div>');
+    '<div class="table-wrap"><table><tr><th>Arete</th><th>Tipo / raza</th><th>Estado</th><th>Reproducción</th><th>Próxima tarea</th><th class="num">Gasto total</th><th></th></tr>'+rows+'</table></div>' : '<div class="empty">Todavía no hay animales registrados.</div>');
   main.appendChild(listCard);
   formCard.querySelector('#btn-add-ganado').addEventListener('click', async ()=>{
     const arete = val('g-arete');
     if(!arete){ showToast('Falta el arete o ID.'); return; }
-    const row = await insertRow('ganado', {arete, tipo:val('g-tipo'), fecha_nacimiento:val('g-fnac')||null, estado:val('g-estado')});
+    const base = {arete, tipo:val('g-tipo'), fecha_nacimiento:val('g-fnac')||null, estado:val('g-estado')};
+    let row = await insertRow('ganado', Object.assign({nombre:val('g-nombre')||null, raza:val('g-raza')||null}, base));
+    if(!row && (val('g-nombre')||val('g-raza'))) row = await insertRow('ganado', base); // por si aún no se ejecutó el SQL nuevo
     if(row){ state.ganado.push(row); render(); }
   });
+  listCard.querySelectorAll('[data-ficha]').forEach(b=>b.addEventListener('click', ()=>go('ganado', {ganadoId:b.getAttribute('data-ficha')})));
   listCard.querySelectorAll('[data-estado]').forEach(sel=>sel.addEventListener('change', async ()=>{
     const row = await updateRow('ganado', sel.getAttribute('data-estado'), {estado: sel.value});
-    if(row){ replaceInState('ganado', row); showToast('Estado actualizado.'); }
+    if(row){ replaceInState('ganado', row); showToast('Estado actualizado.'); render(); }
   }));
-  bindDelete(listCard, 'ganado');
+  bindDelete(listCard, 'ganado', async id=>{
+    const evs = state.eventos_ganado.filter(e=>sid(e.ganado_id)===sid(id));
+    if(evs.length){ await sb.from('eventos_ganado').delete().eq('ganado_id', sid(id)); state.eventos_ganado = state.eventos_ganado.filter(e=>sid(e.ganado_id)!==sid(id)); }
+  }, ()=>'¿Eliminar este animal y toda su ficha? No se puede deshacer. Si lo vendiste, mejor cambia su estado a "Vendido".');
+}
+
+function renderFichaAnimal(main){
+  const g = state.ganado.find(x=>sid(x.id)===sid(nav.ganadoId));
+  if(!g){ go('ganado'); return; }
+  const hoy = todayISO(), r = estadoRepro(g), ev = eventosDe(g.id), tareas = tareasDe(g);
+  const crumbs = document.createElement('div'); crumbs.className='crumbs';
+  crumbs.innerHTML = '<button class="btn-link" id="cr-back">← Todos los animales</button>'; main.appendChild(crumbs);
+  crumbs.querySelector('#cr-back').addEventListener('click', ()=>go('ganado'));
+  const edad = g.fecha_nacimiento ? Math.floor(daysBetween(g.fecha_nacimiento, hoy)/30.44) : null;
+  main.appendChild(titleBlock('🐄 '+esc(g.arete)+(g.nombre?' · '+esc(g.nombre):''),
+    [g.tipo, g.raza, edad!=null?(edad>=24?Math.floor(edad/12)+' años':edad+' meses'):null, g.estado].filter(Boolean).map(esc).join(' · ')));
+  const partos = ev.filter(e=>e.tipo==='Parto').length, servicios = r.servicio ? ev.filter(e=>['Inseminación','Monta natural'].includes(e.tipo) && (!r.parto || e.fecha>r.parto.fecha)).length : 0;
+  main.appendChild(card('', '<div class="grid grid-4">'+
+    metric('Situación', r.preñada?'Preñada':(r.servicio&&!r.diag?'Servida':'Vacía'), r.tone==='green'?'success':r.tone==='red'?'danger':r.tone==='yellow'?'warn':'', esc(r.texto)) +
+    metric('Parto probable', r.fpp?fmtDate(r.fpp):'—', r.fpp?'accent':'', r.fpp?'en '+daysBetween(hoy,r.fpp)+' días · secar el '+fmtDate(r.fsecado):'Se calcula al confirmar la preñez') +
+    metric(r.diasLactancia!=null?'Días en leche':'Días desde el parto', r.diasLactancia!=null?r.diasLactancia:(r.parto?daysBetween(r.parto.fecha,hoy):'—'), '', r.parto?'Último parto: '+fmtDate(r.parto.fecha):'Sin partos anotados') +
+    metric('Partos / servicios', partos+' / '+servicios, '', servicios>2?'Más de 2 servicios: revisar con el veterinario':'Servicios desde el último parto') + '</div>'));
+  main.appendChild(card('Próximas tareas', tareas.length ? '<ul class="alert-list">'+tareas.map(([f,txt,n])=>'<li><span class="dot '+(n||'green')+'"></span><span><b>'+fmtDate(f)+'</b> — '+esc(txt)+'</span></li>').join('')+'</ul>' : '<div class="empty">No hay tareas pendientes para este animal.</div>'));
+
+  const formCard = card('Anotar evento', '<div class="form-row">'+
+    selectField('e-tipo','Qué pasó', TIPOS_EVENTO.map(t=>({v:t,t:ICONO_EVENTO[t]+' '+t}))) +
+    field('e-fecha','Fecha','date','',hoy) +
+    '<div class="field" id="w-resultado"><label for="e-resultado">Resultado</label><select id="e-resultado"><option>Preñada</option><option>Vacía</option></select></div>'+
+    '<div class="field" id="w-toro"><label for="e-toro">Toro / pajilla</label><input id="e-toro" type="text" placeholder="Pajilla Holstein 123"></div>'+
+    '<div class="field" id="w-cria"><label for="e-cria">Cría</label><select id="e-cria"><option>Hembra</option><option>Macho</option><option>Muerta</option></select></div>'+
+    field('e-detalle','Detalle','text','Producto, dosis, peso, observaciones') +
+    field('e-costo','Costo (S/)','number','0') +
+    '<div class="field" id="w-prox"><label for="e-prox">Próxima dosis</label><input id="e-prox" type="date"></div>'+
+    '<button class="btn-primary" id="btn-add-ev">Guardar</button></div>');
+  main.appendChild(formCard);
+  function refreshForm(){
+    const t = val('e-tipo');
+    document.getElementById('w-resultado').style.display = t==='Diagnóstico de preñez' ? '' : 'none';
+    document.getElementById('w-toro').style.display = ['Inseminación','Monta natural'].includes(t) ? '' : 'none';
+    document.getElementById('w-cria').style.display = t==='Parto' ? '' : 'none';
+    document.getElementById('w-prox').style.display = ['Vacuna','Desparasitación','Tratamiento'].includes(t) ? '' : 'none';
+  }
+  refreshForm(); formCard.querySelector('#e-tipo').addEventListener('change', refreshForm);
+  formCard.querySelector('#btn-add-ev').addEventListener('click', async (evt)=>{
+    const tipo = val('e-tipo'), fecha = val('e-fecha')||hoy;
+    if(fecha>hoy && !['Vacuna','Desparasitación','Tratamiento'].includes(tipo)){ showToast('La fecha no puede ser futura.'); return; }
+    const detalle = [tipo==='Parto'?'Cría: '+val('e-cria'):null, val('e-detalle')||null].filter(Boolean).join(' · ');
+    const row = { ganado_id:sid(g.id), tipo, fecha, detalle: detalle||null, costo:Number(val('e-costo'))||0,
+      toro: ['Inseminación','Monta natural'].includes(tipo) ? (val('e-toro')||null) : null,
+      resultado: tipo==='Diagnóstico de preñez' ? val('e-resultado') : null,
+      proxima_fecha: ['Vacuna','Desparasitación','Tratamiento'].includes(tipo) ? (val('e-prox')||null) : null };
+    evt.target.disabled = true;
+    if(row.costo>0){
+      const cat = ['Vacuna','Desparasitación','Tratamiento'].includes(tipo) ? 'Medicinas' : 'Veterinario';
+      const mov = await insertRow('movimientos', {tipo:'costo', area:'ganaderia', categoria:cat, monto:row.costo, fecha, ganado_id:g.id, descripcion:tipo+' · '+g.arete+(row.detalle?' · '+row.detalle:'')});
+      if(mov){ state.movimientos.push(mov); row.movimiento_id = sid(mov.id); }
+    }
+    const saved = await insertRow('eventos_ganado', row);
+    evt.target.disabled = false;
+    if(!saved) return;
+    state.eventos_ganado.push(saved);
+    // Mantener el estado del animal al día
+    let nuevo = null;
+    if(tipo==='Secado' && g.estado==='Activo') nuevo='Seco';
+    if(tipo==='Parto' && g.estado==='Seco') nuevo='Activo';
+    if(nuevo){ const u = await updateRow('ganado', g.id, {estado:nuevo}); if(u) replaceInState('ganado', u); }
+    showToast('Guardado.'+(nuevo?' Estado cambiado a '+nuevo+'.':'')); render();
+  });
+  const filas = ev.map(e=>'<tr><td style="white-space:nowrap">'+fmtDate(e.fecha)+'</td><td>'+ICONO_EVENTO[e.tipo]+' '+esc(e.tipo)+'</td>'+
+    '<td>'+[e.resultado?'<b>'+esc(e.resultado)+'</b>':null, e.toro?'Toro: '+esc(e.toro):null, e.detalle?esc(e.detalle):null, e.proxima_fecha?'Próxima: '+fmtDate(e.proxima_fecha):null].filter(Boolean).join(' · ')+'</td>'+
+    '<td class="num">'+(Number(e.costo)?fmtMoney(e.costo):'—')+'</td><td><button class="btn-danger" data-del="'+e.id+'">Eliminar</button></td></tr>').join('');
+  const hc = card('Historial', ev.length ? '<div class="table-wrap"><table><tr><th>Fecha</th><th>Evento</th><th>Detalle</th><th class="num">Costo</th><th></th></tr>'+filas+'</table></div>' : '<div class="empty">Todavía no hay eventos. Empieza anotando su último parto o su última inseminación.</div>');
+  main.appendChild(hc);
+  const evPrevios = ev.slice();
+  bindDelete(hc, 'eventos_ganado', async id=>{
+    const e = evPrevios.find(x=>sid(x.id)===sid(id));
+    if(e && e.movimiento_id && await deleteRow('movimientos', e.movimiento_id)) state.movimientos = state.movimientos.filter(m=>sid(m.id)!==sid(e.movimiento_id));
+  }, ()=>'¿Eliminar este evento? Si tenía costo, también se borra de "Costos e ingresos".');
 }
 
 // =====================================================================
@@ -951,6 +1106,325 @@ function renderReportes(main){
     '<div style="text-align:center"><div style="height:110px;display:flex;align-items:flex-end;justify-content:center"><div style="width:26px;background:var(--accent);opacity:0.85;border-radius:4px 4px 0 0;height:'+Math.max(2,Math.round(byMonthLeche[m]/maxL*100))+'px"></div></div><div class="subtle" style="font-size:11px;margin-top:4px">'+fmtYM(m)+'</div><div style="font-size:11px;font-weight:600">'+fmtNum(byMonthLeche[m])+' L</div></div>'
   ).join('')+'</div>' : '<div class="empty">Aún no hay registros de leche.</div>';
   main.appendChild(card('Producción de leche por mes', lecheBars));
+}
+
+// =====================================================================
+// Facturas
+// =====================================================================
+const IGV = 0.18;
+function facturaVencida(f){ return f.estado!=='Pagada' && f.fecha_vencimiento && f.fecha_vencimiento < todayISO(); }
+function facturaBadge(f){
+  if(f.estado==='Pagada') return '<span class="badge green">'+(f.tipo==='emitida'?'Cobrada':'Pagada')+'</span>';
+  if(facturaVencida(f)) return '<span class="badge red">Vencida</span>';
+  return '<span class="badge yellow">'+(f.tipo==='emitida'?'Por cobrar':'Por pagar')+'</span>';
+}
+let filtroFact = { tipo:'', estado:'', mes:'' };
+
+function renderFacturas(main){
+  main.appendChild(titleBlock('Facturas','Compras y ventas con comprobante: guarda la foto, controla lo que falta pagar o cobrar y el IGV del mes'));
+  const hoy = todayISO(), ym = hoy.slice(0,7);
+  const pend = state.facturas.filter(f=>f.estado!=='Pagada');
+  const porPagar = sum(pend.filter(f=>f.tipo==='recibida'), f=>f.total);
+  const porCobrar = sum(pend.filter(f=>f.tipo==='emitida'), f=>f.total);
+  const vencidas = state.facturas.filter(facturaVencida);
+  const delMes = state.facturas.filter(f=>(f.fecha_emision||'').slice(0,7)===ym);
+  const igvVentas = sum(delMes.filter(f=>f.tipo==='emitida'), f=>f.igv), igvCompras = sum(delMes.filter(f=>f.tipo==='recibida'), f=>f.igv);
+  main.appendChild(card('', '<div class="grid grid-4">'+
+    metric('Por pagar', fmtMoney(porPagar), porPagar>0?'danger':'', pend.filter(f=>f.tipo==='recibida').length+' factura(s) de compra') +
+    metric('Por cobrar', fmtMoney(porCobrar), porCobrar>0?'warn':'', pend.filter(f=>f.tipo==='emitida').length+' factura(s) de venta') +
+    metric('Vencidas', vencidas.length, vencidas.length?'danger':'success', vencidas.length?fmtMoney(sum(vencidas,f=>f.total)):'Ninguna') +
+    metric('IGV de '+fmtYM(ym), fmtMoney(igvVentas-igvCompras), 'accent', 'Ventas '+fmtMoney(igvVentas)+' − compras '+fmtMoney(igvCompras)) + '</div>'));
+
+  const areaOpts = [{v:'ganaderia',t:'Ganadería'},{v:'agricola',t:'Agrícola'},{v:'general',t:'General / otro'}];
+  const formCard = card('Agregar factura', '<div class="form-row">'+
+    selectField('f-tipo','Tipo',[{v:'recibida',t:'Compra (me la dieron)'},{v:'emitida',t:'Venta (yo la emití)'}]) +
+    field('f-num','Serie y número','text','F001-000123') +
+    field('f-ruc','RUC','text','20123456789') +
+    field('f-razon','Proveedor / cliente','text','Agroveterinaria San José') +
+    field('f-femi','Fecha de emisión','date','',hoy) +
+    field('f-fven','Fecha de vencimiento','date','') +
+    selectField('f-area','Área', areaOpts) +
+    '<div class="field"><label for="f-categoria">Categoría</label><select id="f-categoria"></select></div>' +
+    field('f-total','Total (S/)','number','1180') +
+    selectField('f-igv','IGV',[{v:'si',t:'Incluye IGV 18 %'},{v:'no',t:'Sin IGV (boleta, recibo)'}]) +
+    selectField('f-estado','Estado',[{v:'Pendiente',t:'Pendiente'},{v:'Pagada',t:'Ya está pagada / cobrada'}]) +
+    field('f-desc','Descripción','text','Alimento balanceado 20 sacos') +
+    '<div class="field"><label for="f-archivo">Foto o PDF</label><input id="f-archivo" type="file" accept="image/*,application/pdf"></div>' +
+    '</div><div id="f-calc" class="subtle" style="margin:4px 0 12px"></div>'+
+    '<label style="display:flex;gap:8px;align-items:center;margin-bottom:12px"><input type="checkbox" id="f-mov" checked> Anotar también en "Costos e ingresos" (para que cuente en la ganancia)</label>'+
+    '<button class="btn-primary" id="btn-add-fact">Guardar factura</button>');
+  main.appendChild(formCard);
+
+  function refreshCat(){
+    const area = val('f-area'), tipo = val('f-tipo')==='emitida' ? 'ingreso' : 'costo';
+    const cats = area==='general' ? ['Vehículos','Combustible','Servicios','Impuestos','Otro'] : CATEGORIAS[area][tipo];
+    document.getElementById('f-categoria').innerHTML = cats.map(c=>'<option>'+esc(c)+'</option>').join('');
+    document.getElementById('f-mov').disabled = (area==='general');
+    if(area==='general') document.getElementById('f-mov').checked = false;
+  }
+  function refreshCalc(){
+    const t = Number(val('f-total'))||0, con = val('f-igv')==='si';
+    const sub = con ? t/(1+IGV) : t;
+    document.getElementById('f-calc').textContent = t>0 ? 'Subtotal '+fmtMoney(sub)+' · IGV '+fmtMoney(t-sub)+' · Total '+fmtMoney(t) : '';
+  }
+  refreshCat(); refreshCalc();
+  ['f-area','f-tipo'].forEach(id=>formCard.querySelector('#'+id).addEventListener('change', refreshCat));
+  ['f-total','f-igv'].forEach(id=>formCard.querySelector('#'+id).addEventListener('input', refreshCalc));
+
+  formCard.querySelector('#btn-add-fact').addEventListener('click', async (ev)=>{
+    const total = Number(val('f-total'));
+    if(!(total>0)){ showToast('Ingresa el total de la factura.'); return; }
+    if(!val('f-razon')){ showToast('Falta el proveedor o cliente.'); return; }
+    const btn = ev.target; btn.disabled = true; btn.textContent = 'Guardando…';
+    try{
+      const con = val('f-igv')==='si', subtotal = Math.round((con ? total/(1+IGV) : total)*100)/100;
+      const tipo = val('f-tipo'), area = val('f-area'), estado = val('f-estado');
+      let archivo_path = null;
+      const file = document.getElementById('f-archivo').files[0];
+      if(file){
+        const ext = (file.name.split('.').pop()||'jpg').toLowerCase().replace(/[^a-z0-9]/g,'');
+        const path = (val('f-femi')||hoy).slice(0,7)+'/'+Date.now()+'-'+Math.random().toString(36).slice(2,8)+'.'+ext;
+        const up = await sb.storage.from('facturas').upload(path, file, { contentType:file.type });
+        if(up.error){ showToast('La factura se guardará sin foto: '+up.error.message); } else archivo_path = path;
+      }
+      const row = {
+        tipo, serie_numero:val('f-num'), ruc:val('f-ruc'), razon_social:val('f-razon'),
+        fecha_emision:val('f-femi')||hoy, fecha_vencimiento:val('f-fven')||null,
+        area, categoria:val('f-categoria'), descripcion:val('f-desc'),
+        subtotal, igv:Math.round((total-subtotal)*100)/100, total,
+        estado, fecha_pago: estado==='Pagada' ? (val('f-femi')||hoy) : null, archivo_path
+      };
+      if(document.getElementById('f-mov').checked && area!=='general'){
+        const mov = await insertRow('movimientos', { tipo: tipo==='emitida'?'ingreso':'costo', area, categoria:row.categoria, monto:total, fecha:row.fecha_emision,
+          descripcion:'Factura '+(row.serie_numero||'')+' · '+row.razon_social+(row.descripcion?' · '+row.descripcion:'') });
+        if(mov){ state.movimientos.push(mov); row.movimiento_id = String(mov.id); }
+      }
+      const saved = await insertRow('facturas', row);
+      if(saved){ state.facturas.push(saved); showToast('Factura guardada.'); render(); }
+    } finally { btn.disabled = false; btn.textContent = 'Guardar factura'; }
+  });
+
+  // Lista con filtros
+  const meses = [...new Set(state.facturas.map(f=>(f.fecha_emision||'').slice(0,7)).filter(Boolean))].sort().reverse();
+  const filtros = '<div class="form-row" style="margin-bottom:10px">'+
+    selectField('ff-tipo','Tipo',[{v:'',t:'Todas'},{v:'recibida',t:'Compras'},{v:'emitida',t:'Ventas'}], filtroFact.tipo) +
+    selectField('ff-estado','Estado',[{v:'',t:'Todos'},{v:'pend',t:'Pendientes'},{v:'venc',t:'Vencidas'},{v:'Pagada',t:'Pagadas'}], filtroFact.estado) +
+    selectField('ff-mes','Mes',[{v:'',t:'Todos'}, ...meses.map(m=>({v:m,t:fmtYM(m)}))], filtroFact.mes) +
+    '<button class="btn-ghost" id="btn-xls-fact">⬇ Excel para el contador</button></div>';
+  const lista = state.facturas.filter(f=>
+    (!filtroFact.tipo || f.tipo===filtroFact.tipo) &&
+    (!filtroFact.mes || (f.fecha_emision||'').slice(0,7)===filtroFact.mes) &&
+    (!filtroFact.estado || (filtroFact.estado==='pend' ? f.estado!=='Pagada' : filtroFact.estado==='venc' ? facturaVencida(f) : f.estado===filtroFact.estado))
+  ).sort((a,b)=>(b.fecha_emision||'').localeCompare(a.fecha_emision||''));
+  const rows = lista.map(f=>'<tr><td style="white-space:nowrap">'+fmtDate(f.fecha_emision)+'</td>'+
+    '<td>'+(f.tipo==='emitida'?'Venta':'Compra')+'</td><td>'+esc(f.serie_numero||'—')+'</td>'+
+    '<td>'+esc(f.razon_social)+(f.ruc?'<div class="subtle" style="font-size:11.5px">RUC '+esc(f.ruc)+'</div>':'')+'</td>'+
+    '<td>'+esc(f.categoria||'')+(f.descripcion?'<div class="subtle" style="font-size:11.5px">'+esc(f.descripcion)+'</div>':'')+'</td>'+
+    '<td style="white-space:nowrap">'+fmtDate(f.fecha_vencimiento)+'</td><td>'+facturaBadge(f)+'</td>'+
+    '<td class="num">'+fmtMoney(f.igv)+'</td><td class="num"><b>'+fmtMoney(f.total)+'</b></td>'+
+    '<td style="white-space:nowrap">'+
+      (f.archivo_path?'<button class="btn-ghost" data-ver="'+f.id+'">📎 Ver</button> ':'')+
+      (f.estado!=='Pagada'?'<button class="btn-primary" data-pagar="'+f.id+'">'+(f.tipo==='emitida'?'Cobrada':'Pagada')+'</button> ':'')+
+      '<button class="btn-danger" data-delf="'+f.id+'">Eliminar</button></td></tr>').join('');
+  const listCard = card('Facturas registradas', filtros + (lista.length ?
+    '<div class="table-wrap"><table><tr><th>Emisión</th><th>Tipo</th><th>N.º</th><th>Proveedor / cliente</th><th>Categoría</th><th>Vence</th><th>Estado</th><th class="num">IGV</th><th class="num">Total</th><th></th></tr>'+rows+
+    '<tr><td colspan="7"><b>Total ('+lista.length+')</b></td><td class="num"><b>'+fmtMoney(sum(lista,f=>f.igv))+'</b></td><td class="num"><b>'+fmtMoney(sum(lista,f=>f.total))+'</b></td><td></td></tr></table></div>'
+    : '<div class="empty">No hay facturas con estos filtros.</div>'));
+  main.appendChild(listCard);
+
+  [['ff-tipo','tipo'],['ff-estado','estado'],['ff-mes','mes']].forEach(([id,k])=>listCard.querySelector('#'+id).addEventListener('change', e=>{ filtroFact[k]=e.target.value; render(); }));
+  listCard.querySelector('#btn-xls-fact').addEventListener('click', ()=>{
+    const data = lista.map(f=>({ 'Fecha emisión':f.fecha_emision, 'Tipo':f.tipo==='emitida'?'Venta':'Compra', 'Serie-Número':f.serie_numero||'', 'RUC':f.ruc||'',
+      'Proveedor/Cliente':f.razon_social, 'Área':f.area, 'Categoría':f.categoria||'', 'Descripción':f.descripcion||'',
+      'Subtotal':Number(f.subtotal), 'IGV':Number(f.igv), 'Total':Number(f.total), 'Vencimiento':f.fecha_vencimiento||'', 'Estado':f.estado, 'Fecha pago':f.fecha_pago||'' }));
+    const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(data), 'Facturas');
+    XLSX.writeFile(wb, 'Facturas_FundoAshwin_'+(filtroFact.mes||'todas')+'.xlsx');
+  });
+  listCard.querySelectorAll('[data-ver]').forEach(b=>b.addEventListener('click', async ()=>{
+    const f = state.facturas.find(x=>String(x.id)===b.getAttribute('data-ver'));
+    const { data, error } = await sb.storage.from('facturas').createSignedUrl(f.archivo_path, 300);
+    if(error){ showToast('No se pudo abrir el archivo: '+error.message); return; }
+    window.open(data.signedUrl, '_blank');
+  }));
+  listCard.querySelectorAll('[data-pagar]').forEach(b=>b.addEventListener('click', async ()=>{
+    const row = await updateRow('facturas', b.getAttribute('data-pagar'), { estado:'Pagada', fecha_pago:todayISO() });
+    if(row){ replaceInState('facturas', row); showToast('Marcada como '+(row.tipo==='emitida'?'cobrada':'pagada')+'.'); render(); }
+  }));
+  listCard.querySelectorAll('[data-delf]').forEach(b=>b.addEventListener('click', async ()=>{
+    const f = state.facturas.find(x=>String(x.id)===b.getAttribute('data-delf'));
+    const ok = await askConfirm('¿Eliminar la factura '+esc(f.serie_numero||'')+' de '+esc(f.razon_social)+'?'+(f.movimiento_id?' También se borrará su movimiento en "Costos e ingresos".':''), 'Sí, eliminar', true);
+    if(!ok) return;
+    if(!(await deleteRow('facturas', f.id))) return;
+    state.facturas = state.facturas.filter(x=>x.id!==f.id);
+    if(f.archivo_path) await sb.storage.from('facturas').remove([f.archivo_path]);
+    if(f.movimiento_id && await deleteRow('movimientos', f.movimiento_id)) state.movimientos = state.movimientos.filter(m=>String(m.id)!==String(f.movimiento_id));
+    showToast('Eliminada.'); render();
+  }));
+}
+
+// =====================================================================
+// Créditos
+// =====================================================================
+function cuotasDe(cid){ return state.cuotas.filter(q=>q.credito_id===cid).sort((a,b)=>a.numero-b.numero); }
+function cuotasPendientes(){ return state.cuotas.filter(q=>!q.pagado).sort((a,b)=>a.fecha_pago.localeCompare(b.fecha_pago)); }
+function credito(id){ return state.creditos.find(c=>c.id===id); }
+function addMonths(iso, n){
+  const [y,m,d] = iso.split('-').map(Number);
+  const last = new Date(y, m-1+n+1, 0).getDate();
+  return localISO(new Date(y, m-1+n, Math.min(d, last)));
+}
+function icsDate(iso){ return iso.replace(/-/g,''); }
+function descargarCalendario(cuotas){
+  const lineas = ['BEGIN:VCALENDAR','VERSION:2.0','PRODID:-//Fundo Ashwin//Creditos//ES','CALSCALE:GREGORIAN'];
+  cuotas.forEach(q=>{
+    const c = credito(q.credito_id); if(!c) return;
+    lineas.push('BEGIN:VEVENT','UID:cuota-'+q.id+'@fundoashwin','DTSTAMP:'+new Date().toISOString().replace(/[-:]/g,'').slice(0,15)+'Z',
+      'DTSTART;VALUE=DATE:'+icsDate(q.fecha_pago),'DTEND;VALUE=DATE:'+icsDate(addDays(q.fecha_pago,1)),
+      'SUMMARY:Pagar cuota '+q.numero+' - '+c.entidad+' (S/ '+Number(q.monto).toFixed(2)+')',
+      'DESCRIPTION:Crédito '+c.entidad+' · cuota '+q.numero+' de '+c.num_cuotas,
+      'BEGIN:VALARM','ACTION:DISPLAY','DESCRIPTION:Mañana toca pagar '+c.entidad,'TRIGGER:-PT15H','END:VALARM',
+      'BEGIN:VALARM','ACTION:DISPLAY','DESCRIPTION:Hoy toca pagar '+c.entidad,'TRIGGER:PT8H','END:VALARM',
+      'END:VEVENT');
+  });
+  lineas.push('END:VCALENDAR');
+  const blob = new Blob([lineas.join('\r\n')], {type:'text/calendar'});
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'Cuotas_FundoAshwin.ics'; a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href), 2000);
+}
+
+function renderCreditos(main){
+  main.appendChild(titleBlock('Créditos','Préstamos del banco o caja, sus cuotas y aviso del día de pago'));
+  const hoy = todayISO(), pend = cuotasPendientes();
+  const prox = pend[0];
+  const deudaTotal = sum(pend, q=>q.monto);
+  const vencidas = pend.filter(q=>q.fecha_pago<hoy);
+  const mes = pend.filter(q=>q.fecha_pago.slice(0,7)===hoy.slice(0,7));
+  main.appendChild(card('', '<div class="grid grid-4">'+
+    metric('Próxima cuota', prox ? fmtMoney(prox.monto) : '—', prox ? (prox.fecha_pago<hoy?'danger':daysBetween(hoy,prox.fecha_pago)<=3?'warn':'accent') : 'success',
+      prox ? (credito(prox.credito_id)||{}).entidad+' · '+fmtDate(prox.fecha_pago)+' ('+(prox.fecha_pago<hoy?'vencida':daysBetween(hoy,prox.fecha_pago)===0?'hoy':'en '+daysBetween(hoy,prox.fecha_pago)+' días')+')' : 'No hay cuotas pendientes') +
+    metric('Cuotas de este mes', fmtMoney(sum(mes,q=>q.monto)), '', mes.length+' cuota(s)') +
+    metric('Cuotas vencidas', vencidas.length, vencidas.length?'danger':'success', vencidas.length?fmtMoney(sum(vencidas,q=>q.monto)):'Al día') +
+    metric('Lo que falta pagar', fmtMoney(deudaTotal), '', pend.length+' cuota(s) en total') + '</div>'));
+
+  const formCard = card('Agregar crédito', '<div class="form-row">'+
+    field('c-entidad','Entidad','text','Caja Huancayo') +
+    field('c-monto','Monto prestado (S/)','number','30000') +
+    field('c-ncuotas','Número de cuotas','number','24') +
+    field('c-cuota','Monto de cada cuota (S/)','number','1550') +
+    field('c-fecha','Fecha de la 1.ª cuota','date','') +
+    selectField('c-area','Para qué área',[{v:'ganaderia',t:'Ganadería'},{v:'agricola',t:'Agrícola'},{v:'general',t:'General / otro'}]) +
+    field('c-notas','Notas','text','Compra de 5 vaquillonas') +
+    '<button class="btn-primary" id="btn-add-cred">Agregar</button></div>'+
+    '<p class="subtle" style="margin:0">Se crean todas las cuotas mes a mes. Si una cuota tiene otro monto o fecha, la puedes cambiar en la tabla.</p>');
+  main.appendChild(formCard);
+  formCard.querySelector('#btn-add-cred').addEventListener('click', async (ev)=>{
+    const entidad = val('c-entidad'), monto = Number(val('c-monto')), n = parseInt(val('c-ncuotas'),10), cuota = Number(val('c-cuota')), f1 = val('c-fecha');
+    if(!entidad){ showToast('Falta la entidad.'); return; }
+    if(!(monto>0) || !(n>0) || !(cuota>0)){ showToast('Revisa el monto, el número de cuotas y la cuota.'); return; }
+    if(n>360){ showToast('Máximo 360 cuotas.'); return; }
+    if(!f1){ showToast('Falta la fecha de la primera cuota.'); return; }
+    ev.target.disabled = true;
+    try{
+      const c = await insertRow('creditos', { entidad, monto, num_cuotas:n, monto_cuota:cuota, area:val('c-area'), notas:val('c-notas') });
+      if(!c) return;
+      state.creditos.push(c);
+      const filas = Array.from({length:n}, (_,i)=>({ credito_id:c.id, numero:i+1, fecha_pago:addMonths(f1, i), monto:cuota, pagado:false }));
+      const { data, error } = await sb.from('cuotas').insert(filas).select();
+      if(error){ showToast('Se guardó el crédito pero no las cuotas: '+error.message); }
+      else state.cuotas.push(...data);
+      showToast('Crédito guardado con '+n+' cuotas.'); render();
+    } finally { ev.target.disabled = false; }
+  });
+
+  if(pend.length){
+    const cal = card('Alarma en el celular', '<p style="margin-top:0">Descarga las cuotas pendientes y ábrelas en el celular: se agregan a tu calendario (Google o iPhone) con aviso <b>un día antes</b> y <b>el mismo día a las 8 a. m.</b>, aunque no tengas la app abierta.</p><button class="btn-primary" id="btn-ics">📅 Agregar cuotas a mi calendario</button>'+
+      (('Notification' in window) && Notification.permission!=='granted' ? ' <button class="btn-ghost" id="btn-notif">🔔 Activar avisos en este equipo</button>' : ''));
+    main.appendChild(cal);
+    cal.querySelector('#btn-ics').addEventListener('click', ()=>descargarCalendario(pend));
+    const bn = cal.querySelector('#btn-notif');
+    if(bn) bn.addEventListener('click', async ()=>{ const p = await Notification.requestPermission(); showToast(p==='granted'?'Avisos activados: te avisaremos al abrir la app.':'No se activaron los avisos.'); render(); });
+  }
+
+  state.creditos.forEach(c=>{
+    const qs = cuotasDe(c.id), pagadas = qs.filter(q=>q.pagado);
+    const pct = qs.length ? Math.round(pagadas.length/qs.length*100) : 0;
+    const filas = qs.map(q=>{
+      const tone = q.pagado ? 'green' : q.fecha_pago<hoy ? 'red' : daysBetween(hoy,q.fecha_pago)<=3 ? 'yellow' : '';
+      const txt = q.pagado ? 'Pagada '+fmtDate(q.fecha_pagado) : q.fecha_pago<hoy ? 'Vencida' : daysBetween(hoy,q.fecha_pago)===0 ? 'Hoy' : 'Pendiente';
+      return '<tr><td>'+q.numero+'</td>'+
+        '<td>'+(q.pagado?fmtDate(q.fecha_pago):'<input type="date" data-qfecha="'+q.id+'" value="'+q.fecha_pago+'" style="padding:4px 6px">')+'</td>'+
+        '<td class="num">'+(q.pagado?fmtMoney(q.monto):'<input type="number" inputmode="decimal" step="any" data-qmonto="'+q.id+'" value="'+q.monto+'" style="width:100px;padding:4px 6px;text-align:right">')+'</td>'+
+        '<td><span class="badge '+tone+'">'+txt+'</span></td>'+
+        '<td>'+(q.pagado?'<button class="btn-link" data-qdes="'+q.id+'">Deshacer</button>':'<button class="btn-primary" data-qpag="'+q.id+'">Pagué</button>')+'</td></tr>';
+    }).join('');
+    const cc = card(esc(c.entidad)+' · '+fmtMoney(c.monto),
+      '<p class="subtle" style="margin-top:-6px">'+pagadas.length+' de '+qs.length+' cuotas pagadas ('+pct+' %) · Pagado '+fmtMoney(sum(pagadas,q=>q.monto))+' · Falta '+fmtMoney(sum(qs.filter(q=>!q.pagado),q=>q.monto))+(c.notas?' · '+esc(c.notas):'')+'</p>'+
+      '<div style="height:8px;background:var(--border);border-radius:6px;margin-bottom:14px"><div style="height:8px;width:'+pct+'%;background:var(--success);border-radius:6px"></div></div>'+
+      '<details'+(qs.some(q=>!q.pagado && q.fecha_pago<=addDays(hoy,31))?' open':'')+'><summary style="cursor:pointer;margin-bottom:8px">Ver cuotas</summary>'+
+      '<div class="table-wrap"><table><tr><th>N.º</th><th>Fecha de pago</th><th class="num">Monto</th><th>Estado</th><th></th></tr>'+filas+'</table></div></details>',
+      '<button class="btn-danger" data-delc="'+c.id+'">Eliminar crédito</button>');
+    main.appendChild(cc);
+    cc.querySelectorAll('[data-qpag]').forEach(b=>b.addEventListener('click', async ()=>{
+      const q = state.cuotas.find(x=>String(x.id)===b.getAttribute('data-qpag'));
+      const conGasto = c.area!=='general' && await askConfirm('¿Anotar también esta cuota ('+fmtMoney(q.monto)+') como gasto en "Costos e ingresos"?', 'Sí, anotar', false);
+      const patch = { pagado:true, fecha_pagado:todayISO() };
+      if(conGasto){
+        const mov = await insertRow('movimientos', { tipo:'costo', area:c.area, categoria:'Otro', monto:Number(q.monto), fecha:todayISO(), descripcion:'Cuota '+q.numero+' crédito '+c.entidad });
+        if(mov){ state.movimientos.push(mov); patch.movimiento_id = String(mov.id); }
+      }
+      const row = await updateRow('cuotas', q.id, patch);
+      if(row){ replaceInState('cuotas', row); showToast('Cuota '+q.numero+' pagada.'); render(); }
+    }));
+    cc.querySelectorAll('[data-qdes]').forEach(b=>b.addEventListener('click', async ()=>{
+      const q = state.cuotas.find(x=>String(x.id)===b.getAttribute('data-qdes'));
+      if(q.movimiento_id && await deleteRow('movimientos', q.movimiento_id)) state.movimientos = state.movimientos.filter(m=>String(m.id)!==String(q.movimiento_id));
+      const row = await updateRow('cuotas', q.id, { pagado:false, fecha_pagado:null, movimiento_id:null });
+      if(row){ replaceInState('cuotas', row); render(); }
+    }));
+    cc.querySelectorAll('[data-qfecha]').forEach(inp=>inp.addEventListener('change', async ()=>{
+      if(!inp.value) return;
+      const row = await updateRow('cuotas', inp.getAttribute('data-qfecha'), { fecha_pago:inp.value });
+      if(row){ replaceInState('cuotas', row); showToast('Fecha actualizada.'); }
+    }));
+    cc.querySelectorAll('[data-qmonto]').forEach(inp=>inp.addEventListener('change', async ()=>{
+      const v = Number(inp.value); if(!(v>0)){ showToast('Monto no válido.'); return; }
+      const row = await updateRow('cuotas', inp.getAttribute('data-qmonto'), { monto:v });
+      if(row){ replaceInState('cuotas', row); showToast('Monto actualizado.'); }
+    }));
+    cc.querySelector('[data-delc]').addEventListener('click', async ()=>{
+      const ok = await askConfirm('¿Eliminar el crédito de '+esc(c.entidad)+' y todas sus cuotas? No se puede deshacer.', 'Sí, eliminar', true);
+      if(!ok) return;
+      if(await deleteRow('creditos', c.id)){ state.creditos = state.creditos.filter(x=>x.id!==c.id); state.cuotas = state.cuotas.filter(q=>q.credito_id!==c.id); showToast('Crédito eliminado.'); render(); }
+    });
+  });
+  if(!state.creditos.length) main.appendChild(card('', '<div class="empty">Todavía no hay créditos registrados.</div>'));
+}
+
+// Alertas de pagos (se usan en el Panel general) y aviso del navegador al abrir la app
+function alertasFinanzas(){
+  const hoy = todayISO(), out = [];
+  cuotasPendientes().forEach(q=>{
+    const c = credito(q.credito_id); if(!c) return;
+    const dd = daysBetween(hoy, q.fecha_pago);
+    if(dd<0) out.push(['red', 'Cuota '+q.numero+' de <b>'+esc(c.entidad)+'</b> ('+fmtMoney(q.monto)+') <b>vencida</b> desde el '+fmtDate(q.fecha_pago)+'.']);
+    else if(dd===0) out.push(['red', '<b>Hoy</b> toca pagar la cuota '+q.numero+' de <b>'+esc(c.entidad)+'</b>: '+fmtMoney(q.monto)+'.']);
+    else if(dd<=5) out.push(['yellow', 'Cuota '+q.numero+' de <b>'+esc(c.entidad)+'</b> ('+fmtMoney(q.monto)+') en '+dd+' día(s), el '+fmtDate(q.fecha_pago)+'.']);
+  });
+  state.facturas.filter(f=>f.estado!=='Pagada' && f.fecha_vencimiento).forEach(f=>{
+    const dd = daysBetween(hoy, f.fecha_vencimiento), que = f.tipo==='emitida' ? 'cobrar' : 'pagar';
+    if(dd<0) out.push(['red', 'Factura '+esc(f.serie_numero||'')+' de <b>'+esc(f.razon_social)+'</b> ('+fmtMoney(f.total)+') vencida sin '+que+' desde el '+fmtDate(f.fecha_vencimiento)+'.']);
+    else if(dd<=5) out.push(['yellow', 'Factura '+esc(f.serie_numero||'')+' de <b>'+esc(f.razon_social)+'</b> por '+que+' ('+fmtMoney(f.total)+') vence '+(dd===0?'hoy':'en '+dd+' día(s)')+'.']);
+  });
+  return out;
+}
+function avisoNavegador(){
+  if(!('Notification' in window) || Notification.permission!=='granted') return;
+  const hoy = todayISO(), clave = 'aviso-'+hoy;
+  try{ if(localStorage.getItem(clave)) return; }catch(e){}
+  const urg = cuotasPendientes().filter(q=>daysBetween(hoy,q.fecha_pago)<=1);
+  if(!urg.length) return;
+  const txt = urg.map(q=>{ const c=credito(q.credito_id); return (c?c.entidad:'')+' '+fmtMoney(q.monto)+' ('+(q.fecha_pago<hoy?'vencida':q.fecha_pago===hoy?'hoy':'mañana')+')'; }).join(' · ');
+  try{ new Notification('Fundo Ashwin: cuotas por pagar', { body:txt }); localStorage.setItem(clave,'1'); }catch(e){}
 }
 
 // =====================================================================
@@ -1308,6 +1782,7 @@ async function start(session){
   document.getElementById('main').innerHTML = '<div class="empty">Cargando datos…</div>';
   await fetchAll();
   render();
+  avisoNavegador();
 }
 document.getElementById('btn-logout').addEventListener('click', async ()=>{ await sb.auth.signOut(); renderLogin(); });
 
