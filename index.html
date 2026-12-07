@@ -859,8 +859,10 @@ async function guardarLabor(o){
 // Ganado
 // =====================================================================
 // ---- Ficha reproductiva y sanitaria del ganado
-const TIPOS_EVENTO = ['Celo','Inseminación','Monta natural','Diagnóstico de preñez','Parto','Aborto','Secado','Vacuna','Desparasitación','Tratamiento','Pesaje','Otro'];
-const ICONO_EVENTO = {'Celo':'🔥','Inseminación':'💉','Monta natural':'🐂','Diagnóstico de preñez':'🩺','Parto':'🐄','Aborto':'⚠️','Secado':'🥛','Vacuna':'💊','Desparasitación':'🪱','Tratamiento':'🩹','Pesaje':'⚖️','Otro':'📝'};
+const TIPOS_EVENTO = ['Celo','Inseminación','Monta natural','Diagnóstico de preñez','Parto','Aborto','Secado','Prueba CMT','Conteo RCS','Mastitis clínica','Vacuna','Desparasitación','Tratamiento','Pesaje','Otro'];
+const ICONO_EVENTO = {'Celo':'🔥','Inseminación':'💉','Monta natural':'🐂','Diagnóstico de preñez':'🩺','Parto':'🐄','Aborto':'⚠️','Secado':'🥛','Prueba CMT':'🧪','Conteo RCS':'🔬','Mastitis clínica':'🚨','Vacuna':'💊','Desparasitación':'🪱','Tratamiento':'🩹','Pesaje':'⚖️','Otro':'📝'};
+// Eventos que llevan "próxima fecha" (dosis o fin del retiro de leche)
+const CON_PROXIMA = ['Vacuna','Desparasitación','Tratamiento','Mastitis clínica'];
 const DIAS_GESTACION = 283, DIAS_SECADO = 60, DIAS_CELO = 21;
 const sid = x => String(x);
 function eventosDe(gid){ return state.eventos_ganado.filter(e=>sid(e.ganado_id)===sid(gid)).sort((a,b)=>b.fecha.localeCompare(a.fecha) || sid(b.created_at||'').localeCompare(sid(a.created_at||''))); }
@@ -883,6 +885,32 @@ function estadoRepro(g){
   else r.texto = 'Sin datos reproductivos', r.tone='';
   return r;
 }
+// ---- Salud de ubre (células somáticas)
+// Cuartos: DA = delantero derecho, DP = posterior derecho, IA = delantero izquierdo, IP = posterior izquierdo
+const CUARTOS = [['DA','Del. derecho'],['DP','Post. derecho'],['IA','Del. izquierdo'],['IP','Post. izquierdo']];
+const CMT_GRADOS = ['N','T','1','2','3'];   // Negativo, Trazas, 1, 2, 3
+const CMT_RCS = {'N':'< 200 mil','T':'150–500 mil','1':'400 mil–1.5 M','2':'0.8–5 M','3':'> 5 M'}; // equivalencia aproximada en cél/mL
+function parseCMT(txt){ const o={}; (txt||'').split('·').forEach(p=>{ const [k,v]=p.split(':').map(x=>(x||'').trim()); if(k&&v) o[k]=v; }); return o; }
+function cmtTone(g){ return g==='2'||g==='3' ? 'red' : g==='1' ? 'yellow' : 'green'; }
+function rcsTone(n){ n=Number(n); return n>400000 ? 'red' : n>200000 ? 'yellow' : 'green'; }
+function fmtRCS(n){ n=Number(n)||0; return n>=1000000 ? fmtNum(n/1000000)+' M cél/mL' : fmtNum(Math.round(n/1000))+' mil cél/mL'; }
+// Último resultado de ubre del animal (CMT o RCS, el más reciente)
+function saludUbre(g){
+  const ev = eventosDe(g.id);
+  const cmt = ev.find(e=>e.tipo==='Prueba CMT' && e.resultado), rcs = ev.find(e=>e.tipo==='Conteo RCS' && e.resultado);
+  const hace12 = addDays(todayISO(), -365);
+  const mastitis12 = ev.filter(e=>e.tipo==='Mastitis clínica' && e.fecha>=hace12).length;
+  const r = { cmt, rcs, mastitis12, tone:'', texto:'Sin pruebas', ultimo:null };
+  let tCmt = null, tRcs = null, malos = [];
+  if(cmt){ const c = parseCMT(cmt.resultado), grados = CUARTOS.map(([k])=>c[k]).filter(Boolean);
+    tCmt = grados.some(x=>cmtTone(x)==='red') ? 'red' : grados.some(x=>cmtTone(x)==='yellow') ? 'yellow' : 'green';
+    malos = CUARTOS.filter(([k])=>c[k] && cmtTone(c[k])!=='green').map(([k])=>k+' '+c[k]); }
+  if(rcs) tRcs = rcsTone(rcs.resultado);
+  // Manda la prueba más reciente
+  if(cmt && (!rcs || cmt.fecha>=rcs.fecha)){ r.ultimo=cmt; r.tone=tCmt; r.texto = tCmt==='green' ? 'CMT negativo' : 'CMT: '+malos.join(', '); r.malos = malos; }
+  else if(rcs){ r.ultimo=rcs; r.tone=tRcs; r.texto = 'RCS '+fmtRCS(rcs.resultado); }
+  return r;
+}
 // Próximas tareas de un animal: [fecha, texto, nivel]
 function tareasDe(g){
   if(g.estado==='Vendido') return [];
@@ -897,8 +925,19 @@ function tareasDe(g){
     t.push([r.fpp, 'Parto probable', daysBetween(hoy,r.fpp)<=15?(daysBetween(hoy,r.fpp)<0?'red':'yellow'):'']);
   }
   if(r.parto && !r.servicio && !r.preñada && r.diasAbiertos>=45) t.push([addDays(r.parto.fecha,45), 'Ya puede volver a servirse ('+r.diasAbiertos+' días desde el parto)', r.diasAbiertos>90?'red':'yellow']);
+  // Ubre: resultado alto en la última prueba → revisar / repetir
+  const u = saludUbre(g);
+  if(u.ultimo && g.estado==='Activo'){
+    if(u.tone==='red') t.push([u.ultimo.fecha, 'Ubre: '+u.texto+' — probable mastitis, revisar con el veterinario', 'red']);
+    else if(u.tone==='yellow') t.push([addDays(u.ultimo.fecha, 7), 'Ubre: '+u.texto+' — repetir la prueba CMT', daysBetween(hoy, addDays(u.ultimo.fecha,7))<=0?'yellow':'']);
+  }
+  // Fin del retiro de leche por mastitis
+  eventosDe(g.id).filter(e=>e.tipo==='Mastitis clínica' && e.proxima_fecha).forEach(e=>{
+    const d = daysBetween(hoy, e.proxima_fecha);
+    if(d>=0) t.push([e.proxima_fecha, 'Leche en retiro (no mezclar en el tanque) hasta esta fecha'+(e.detalle?' · '+e.detalle:''), 'red']);
+  });
   // Próximas dosis (vacunas, desparasitación, tratamientos) que aún no se han aplicado
-  eventosDe(g.id).filter(e=>e.proxima_fecha).forEach(e=>{
+  eventosDe(g.id).filter(e=>e.proxima_fecha && e.tipo!=='Mastitis clínica').forEach(e=>{
     const aplicado = eventosDe(g.id).some(x=>x.tipo===e.tipo && x.fecha>=e.proxima_fecha && x.id!==e.id && (x.detalle||'')===(e.detalle||''));
     if(!aplicado){ const d = daysBetween(hoy, e.proxima_fecha); t.push([e.proxima_fecha, 'Próxima dosis: '+e.tipo+(e.detalle?' ('+e.detalle+')':''), d<0?'red':d<=7?'yellow':'']); }
   });
@@ -926,6 +965,15 @@ function renderGanado(main){
     metric('Preñadas', preñadas, preñadas?'success':'', activos.length?fmtPct(preñadas/activos.length*100)+' del hato':'') +
     metric('Partos en 30 días', partos30, partos30?'warn':'') +
     metric('Vacías +90 días', abiertas, abiertas?'danger':'success', 'Cada día vacía es leche que no llega') + '</div>'));
+  // Salud de ubre del hato en ordeño
+  const enOrdeño = state.ganado.filter(g=>g.estado==='Activo'), ubres = enOrdeño.map(saludUbre);
+  const conPrueba = ubres.filter(u=>u.ultimo), altas = conPrueba.filter(u=>u.tone==='red').length, dudosas = conPrueba.filter(u=>u.tone==='yellow').length;
+  const sinPrueba30 = ubres.filter(u=>!u.ultimo || daysBetween(u.ultimo.fecha, todayISO())>30).length;
+  if(enOrdeño.length) main.appendChild(card('Salud de ubre (células somáticas)', '<div class="grid grid-4">'+
+    metric('Ubres sanas', conPrueba.length-altas-dudosas, 'success', conPrueba.length?fmtPct((conPrueba.length-altas-dudosas)/conPrueba.length*100)+' de las evaluadas':'Anota una Prueba CMT en la ficha de cada vaca') +
+    metric('A vigilar', dudosas, dudosas?'warn':'', 'CMT 1 o RCS 200–400 mil') +
+    metric('Probable mastitis', altas, altas?'danger':'success', 'CMT 2–3 o RCS > 400 mil') +
+    metric('Sin prueba en 30 días', sinPrueba30, sinPrueba30?'warn':'success', 'Lo ideal: CMT a cada vaca al menos 1 vez al mes') + '</div>'));
   const formCard = card('Agregar animal', '<div class="form-row">'+
     field('g-arete','Arete / ID','text','052') + field('g-nombre','Nombre','text','Lucera') + field('g-tipo','Tipo','text','Vaca lechera') + field('g-raza','Raza','text','Holstein') +
     field('g-fnac','Fecha nacimiento','date','') + selectField('g-estado','Estado',['Activo','Seco','Vendido']) +
@@ -933,15 +981,16 @@ function renderGanado(main){
   main.appendChild(formCard);
   const rows = state.ganado.map(g=>{
     const gasto = sum(state.movimientos.filter(m=>sid(m.ganado_id)===sid(g.id) && m.tipo==='costo'), m=>m.monto);
-    const r = estadoRepro(g), prox = tareasDe(g)[0];
+    const r = estadoRepro(g), prox = tareasDe(g)[0], u = saludUbre(g);
     return '<tr><td><button class="btn-link" data-ficha="'+g.id+'"><b>'+esc(g.arete)+'</b>'+(g.nombre?' · '+esc(g.nombre):'')+'</button></td><td>'+esc([g.tipo,g.raza].filter(Boolean).join(' · '))+'</td>'+
       '<td><select data-estado="'+g.id+'">'+['Activo','Seco','Vendido'].map(e=>'<option'+(e===g.estado?' selected':'')+'>'+e+'</option>').join('')+'</select></td>'+
       '<td><span class="badge '+r.tone+'">'+esc(r.texto)+'</span></td>'+
+      '<td>'+(u.ultimo?'<span class="badge '+u.tone+'">'+esc(u.texto)+'</span>':'—')+'</td>'+
       '<td>'+(prox?'<span class="badge '+prox[2]+'">'+fmtDate(prox[0])+'</span> '+esc(prox[1]):'—')+'</td>'+
       '<td class="num">'+fmtMoney(gasto)+'</td><td><button class="btn-danger" data-del="'+g.id+'">Eliminar</button></td></tr>';
   }).join('');
   const listCard = card('Animales registrados', state.ganado.length ?
-    '<div class="table-wrap"><table><tr><th>Arete</th><th>Tipo / raza</th><th>Estado</th><th>Reproducción</th><th>Próxima tarea</th><th class="num">Gasto total</th><th></th></tr>'+rows+'</table></div>' : '<div class="empty">Todavía no hay animales registrados.</div>');
+    '<div class="table-wrap"><table><tr><th>Arete</th><th>Tipo / raza</th><th>Estado</th><th>Reproducción</th><th>Ubre</th><th>Próxima tarea</th><th class="num">Gasto total</th><th></th></tr>'+rows+'</table></div>' : '<div class="empty">Todavía no hay animales registrados.</div>');
   main.appendChild(listCard);
   formCard.querySelector('#btn-add-ganado').addEventListener('click', async ()=>{
     const arete = val('g-arete');
@@ -978,6 +1027,14 @@ function renderFichaAnimal(main){
     metric('Parto probable', r.fpp?fmtDate(r.fpp):'—', r.fpp?'accent':'', r.fpp?'en '+daysBetween(hoy,r.fpp)+' días · secar el '+fmtDate(r.fsecado):'Se calcula al confirmar la preñez') +
     metric(r.diasLactancia!=null?'Días en leche':'Días desde el parto', r.diasLactancia!=null?r.diasLactancia:(r.parto?daysBetween(r.parto.fecha,hoy):'—'), '', r.parto?'Último parto: '+fmtDate(r.parto.fecha):'Sin partos anotados') +
     metric('Partos / servicios', partos+' / '+servicios, '', servicios>2?'Más de 2 servicios: revisar con el veterinario':'Servicios desde el último parto') + '</div>'));
+  const u = saludUbre(g);
+  const cmtVals = u.cmt ? parseCMT(u.cmt.resultado) : {};
+  const cuartosHTML = u.cmt ? '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:4px">'+CUARTOS.map(([k,n])=>'<span class="badge '+(cmtVals[k]?cmtTone(cmtVals[k]):'')+'" title="'+n+(cmtVals[k]?' · aprox. '+CMT_RCS[cmtVals[k]]+' cél/mL':'')+'">'+k+': '+esc(cmtVals[k]||'—')+'</span>').join('')+'</div>' : '';
+  const toneM = t => t==='red'?'danger':t==='yellow'?'warn':t==='green'?'success':'';
+  main.appendChild(card('Salud de ubre', '<div class="grid grid-3">'+
+    metric('Última prueba CMT', u.cmt?fmtDate(u.cmt.fecha):'—', u.cmt?toneM(cmtTone(CMT_GRADOS.slice().reverse().find(x=>Object.values(cmtVals).includes(x))||'N')):'', u.cmt?cuartosHTML:'Hazla con la paleta y el reactivo CMT, cuarto por cuarto') +
+    metric('Último RCS (laboratorio)', u.rcs?fmtRCS(u.rcs.resultado):'—', u.rcs?toneM(rcsTone(u.rcs.resultado)):'', u.rcs?fmtDate(u.rcs.fecha)+' · sana < 200 mil · alerta > 400 mil':'Anota el conteo cuando te llegue el análisis') +
+    metric('Mastitis en 12 meses', u.mastitis12, u.mastitis12>=3?'danger':u.mastitis12?'warn':'success', u.mastitis12>=3?'Mastitis repetida: evaluar si conviene descartarla':'Casos clínicos anotados') + '</div>'));
   main.appendChild(card('Próximas tareas', tareas.length ? '<ul class="alert-list">'+tareas.map(([f,txt,n])=>'<li><span class="dot '+(n||'green')+'"></span><span><b>'+fmtDate(f)+'</b> — '+esc(txt)+'</span></li>').join('')+'</ul>' : '<div class="empty">No hay tareas pendientes para este animal.</div>'));
 
   const formCard = card('Anotar evento', '<div class="form-row">'+
@@ -986,9 +1043,12 @@ function renderFichaAnimal(main){
     '<div class="field" id="w-resultado"><label for="e-resultado">Resultado</label><select id="e-resultado"><option>Preñada</option><option>Vacía</option></select></div>'+
     '<div class="field" id="w-toro"><label for="e-toro">Toro / pajilla</label><input id="e-toro" type="text" placeholder="Pajilla Holstein 123"></div>'+
     '<div class="field" id="w-cria"><label for="e-cria">Cría</label><select id="e-cria"><option>Hembra</option><option>Macho</option><option>Muerta</option></select></div>'+
+    CUARTOS.map(([k,n])=>'<div class="field w-cmt"><label for="e-cmt-'+k+'">'+n+' ('+k+')</label><select id="e-cmt-'+k+'">'+CMT_GRADOS.map(x=>'<option value="'+x+'">'+(x==='N'?'N · Negativo':x==='T'?'T · Trazas':x)+'</option>').join('')+'</select></div>').join('')+
+    '<div class="field" id="w-rcs"><label for="e-rcs">RCS (miles de cél/mL)</label><input id="e-rcs" type="number" min="0" placeholder="250 = 250 000"></div>'+
+    '<div class="field" id="w-cuarto"><label for="e-cuarto">Cuarto afectado</label><select id="e-cuarto">'+CUARTOS.map(([k,n])=>'<option value="'+k+'">'+n+' ('+k+')</option>').join('')+'<option value="Varios">Varios</option></select></div>'+
     field('e-detalle','Detalle','text','Producto, dosis, peso, observaciones') +
     field('e-costo','Costo (S/)','number','0') +
-    '<div class="field" id="w-prox"><label for="e-prox">Próxima dosis</label><input id="e-prox" type="date"></div>'+
+    '<div class="field" id="w-prox"><label for="e-prox" id="l-prox">Próxima dosis</label><input id="e-prox" type="date"></div>'+
     '<button class="btn-primary" id="btn-add-ev">Guardar</button></div>');
   main.appendChild(formCard);
   function refreshForm(){
@@ -996,20 +1056,27 @@ function renderFichaAnimal(main){
     document.getElementById('w-resultado').style.display = t==='Diagnóstico de preñez' ? '' : 'none';
     document.getElementById('w-toro').style.display = ['Inseminación','Monta natural'].includes(t) ? '' : 'none';
     document.getElementById('w-cria').style.display = t==='Parto' ? '' : 'none';
-    document.getElementById('w-prox').style.display = ['Vacuna','Desparasitación','Tratamiento'].includes(t) ? '' : 'none';
+    document.getElementById('w-prox').style.display = CON_PROXIMA.includes(t) ? '' : 'none';
+    document.getElementById('l-prox').textContent = t==='Mastitis clínica' ? 'Leche apta desde (fin del retiro)' : 'Próxima dosis';
+    formCard.querySelectorAll('.w-cmt').forEach(el=>el.style.display = t==='Prueba CMT' ? '' : 'none');
+    document.getElementById('w-rcs').style.display = t==='Conteo RCS' ? '' : 'none';
+    document.getElementById('w-cuarto').style.display = t==='Mastitis clínica' ? '' : 'none';
   }
   refreshForm(); formCard.querySelector('#e-tipo').addEventListener('change', refreshForm);
   formCard.querySelector('#btn-add-ev').addEventListener('click', async (evt)=>{
     const tipo = val('e-tipo'), fecha = val('e-fecha')||hoy;
     if(fecha>hoy && !['Vacuna','Desparasitación','Tratamiento'].includes(tipo)){ showToast('La fecha no puede ser futura.'); return; }
-    const detalle = [tipo==='Parto'?'Cría: '+val('e-cria'):null, val('e-detalle')||null].filter(Boolean).join(' · ');
+    let resultado = tipo==='Diagnóstico de preñez' ? val('e-resultado') : null;
+    if(tipo==='Prueba CMT') resultado = CUARTOS.map(([k])=>k+':'+val('e-cmt-'+k)).join(' · ');
+    if(tipo==='Conteo RCS'){ const miles = Number(val('e-rcs')); if(!(miles>0)){ showToast('Escribe el RCS en miles (ej.: 250).'); return; } resultado = String(Math.round(miles*1000)); }
+    const detalle = [tipo==='Parto'?'Cría: '+val('e-cria'):null, tipo==='Mastitis clínica'?'Cuarto: '+val('e-cuarto'):null, val('e-detalle')||null].filter(Boolean).join(' · ');
     const row = { ganado_id:sid(g.id), tipo, fecha, detalle: detalle||null, costo:Number(val('e-costo'))||0,
       toro: ['Inseminación','Monta natural'].includes(tipo) ? (val('e-toro')||null) : null,
-      resultado: tipo==='Diagnóstico de preñez' ? val('e-resultado') : null,
-      proxima_fecha: ['Vacuna','Desparasitación','Tratamiento'].includes(tipo) ? (val('e-prox')||null) : null };
+      resultado,
+      proxima_fecha: CON_PROXIMA.includes(tipo) ? (val('e-prox')||null) : null };
     evt.target.disabled = true;
     if(row.costo>0){
-      const cat = ['Vacuna','Desparasitación','Tratamiento'].includes(tipo) ? 'Medicinas' : 'Veterinario';
+      const cat = ['Vacuna','Desparasitación','Tratamiento','Mastitis clínica'].includes(tipo) ? 'Medicinas' : 'Veterinario';
       const mov = await insertRow('movimientos', {tipo:'costo', area:'ganaderia', categoria:cat, monto:row.costo, fecha, ganado_id:g.id, descripcion:tipo+' · '+g.arete+(row.detalle?' · '+row.detalle:'')});
       if(mov){ state.movimientos.push(mov); row.movimiento_id = sid(mov.id); }
     }
@@ -1025,7 +1092,7 @@ function renderFichaAnimal(main){
     showToast('Guardado.'+(nuevo?' Estado cambiado a '+nuevo+'.':'')); render();
   });
   const filas = ev.map(e=>'<tr><td style="white-space:nowrap">'+fmtDate(e.fecha)+'</td><td>'+ICONO_EVENTO[e.tipo]+' '+esc(e.tipo)+'</td>'+
-    '<td>'+[e.resultado?'<b>'+esc(e.resultado)+'</b>':null, e.toro?'Toro: '+esc(e.toro):null, e.detalle?esc(e.detalle):null, e.proxima_fecha?'Próxima: '+fmtDate(e.proxima_fecha):null].filter(Boolean).join(' · ')+'</td>'+
+    '<td>'+[e.resultado?'<b>'+esc(e.tipo==='Conteo RCS'?fmtRCS(e.resultado):e.resultado)+'</b>':null, e.toro?'Toro: '+esc(e.toro):null, e.detalle?esc(e.detalle):null, e.proxima_fecha?(e.tipo==='Mastitis clínica'?'Retiro hasta: ':'Próxima: ')+fmtDate(e.proxima_fecha):null].filter(Boolean).join(' · ')+'</td>'+
     '<td class="num">'+(Number(e.costo)?fmtMoney(e.costo):'—')+'</td><td><button class="btn-danger" data-del="'+e.id+'">Eliminar</button></td></tr>').join('');
   const hc = card('Historial', ev.length ? '<div class="table-wrap"><table><tr><th>Fecha</th><th>Evento</th><th>Detalle</th><th class="num">Costo</th><th></th></tr>'+filas+'</table></div>' : '<div class="empty">Todavía no hay eventos. Empieza anotando su último parto o su última inseminación.</div>');
   main.appendChild(hc);
